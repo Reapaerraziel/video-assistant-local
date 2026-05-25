@@ -1,0 +1,7 @@
+venv/
+whisper/
+*.wav
+*.mp4
+*.mkv
+transcripts/
+__pycache__/
