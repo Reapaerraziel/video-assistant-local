@@ -4,8 +4,12 @@ Transcribe y chatea con cualquier video usando Whisper.cpp + LM Studio
 """
 
 import os
+import re
 import sys
+import json
 import time
+import shutil
+import tempfile
 import subprocess
 from pathlib import Path
 from datetime import datetime
@@ -26,6 +30,23 @@ CONFIG = {
     "output_dir": "transcripciones",          # carpeta donde se guardan las transcripciones
 }
 
+# Sobrescribe CONFIG con config.json (junto al script) y variables de entorno
+# VIDEO_ASSISTANT_<CLAVE>, p. ej. VIDEO_ASSISTANT_WHISPER_CLI.
+def load_config():
+    cfg_path = Path(__file__).with_name("config.json")
+    if cfg_path.exists():
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                CONFIG.update({k: v for k, v in json.load(f).items() if k in CONFIG})
+        except (OSError, ValueError) as e:
+            print(f"⚠️  No se pudo leer config.json: {e}")
+    for key, default in list(CONFIG.items()):
+        env = os.environ.get(f"VIDEO_ASSISTANT_{key.upper()}")
+        if env is not None:
+            CONFIG[key] = type(default)(env)
+
+load_config()
+
 # ─────────────────────────────────────────────
 # CLIENTE LM STUDIO
 # ─────────────────────────────────────────────
@@ -43,7 +64,7 @@ def print_separator(char="─", width=55):
 def print_header():
     print_separator("═")
     print("  🎬  VIDEO ASSISTANT — 100% Local")
-    print("  Whisper.cpp (Vulkan) + Qwen3-14B · LM Studio")
+    print("  Whisper.cpp (Vulkan) + LM Studio")
     print_separator("═")
 
 def step(icon, label, status="running"):
@@ -58,19 +79,52 @@ def section(title):
     print(f"  ▶  {title}")
     print(f"{'─'*55}")
 
-def progress_bar(label, width=40):
-    """Barra de progreso animada simple (spinner)"""
-    spinner = ["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"]
-    for i in range(12):
-        print(f"\r  {spinner[i % len(spinner)]}  {label}...", end="", flush=True)
-        time.sleep(0.08)
-    print(f"\r  ✅  {label}   ", flush=True)
-
 def format_time(seconds):
     """Convierte segundos a formato legible"""
     m, s = divmod(int(seconds), 60)
     h, m = divmod(m, 60)
     return f"{h:02d}:{m:02d}:{s:02d}"
+
+def strip_think(text):
+    """Elimina los bloques <think>...</think> que emiten modelos como Qwen3"""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    text = re.sub(r"^.*?</think>", "", text, flags=re.S)  # <think> abierto fuera del texto
+    return text.strip()
+
+def chunk_text(text, size):
+    """Divide el texto en bloques de ~size caracteres cortando en saltos de línea/espacios"""
+    chunks, start = [], 0
+    while start < len(text):
+        end = min(start + size, len(text))
+        if end < len(text):
+            cut = max(text.rfind("\n", start, end), text.rfind(" ", start, end))
+            if cut > start + size // 2:
+                end = cut
+        chunks.append(text[start:end].strip())
+        start = end
+    return [c for c in chunks if c]
+
+def stream_chat(messages):
+    """Envía mensajes al LLM con streaming; imprime la respuesta sin bloques <think>"""
+    response = client.chat.completions.create(
+        model=CONFIG["lmstudio_model"], messages=messages, stream=True
+    )
+    raw, printed = "", 0
+    for chunk in response:
+        if not chunk.choices:
+            continue
+        piece = chunk.choices[0].delta.content
+        if not piece:
+            continue
+        raw += piece
+        # Mientras haya un <think> sin cerrar, no se imprime nada
+        if "<think>" in raw and "</think>" not in raw:
+            continue
+        clean = strip_think(raw)
+        if len(clean) > printed:
+            print(clean[printed:], end="", flush=True)
+            printed = len(clean)
+    return strip_think(raw)
 
 def save_transcript(text, video_path):
     """Guarda la transcripción en archivo .txt"""
@@ -118,17 +172,17 @@ def load_existing_transcript():
 # ─────────────────────────────────────────────
 # CONVERSIÓN A WAV CON FFMPEG
 # ─────────────────────────────────────────────
-def convert_to_wav(video_path):
+def convert_to_wav(video_path, wav_path):
     """Convierte el video a WAV 16kHz mono (requerido por Whisper.cpp)"""
-    wav_path = str(Path(video_path).with_suffix(".wav"))
-    if os.path.exists(wav_path):
-        step("🔊", f"WAV temporal ya existe, reutilizando", "info")
-        return wav_path
+    if shutil.which("ffmpeg") is None:
+        step("FFmpeg", "No encontrado en el PATH (prueba: ffmpeg -version)", "error")
+        sys.exit(1)
 
     step("🔄", "Convirtiendo a WAV con FFmpeg (16kHz mono)...", "running")
     cmd = [
         "ffmpeg", "-y",
         "-i", video_path,
+        "-vn",
         "-ar", "16000",
         "-ac", "1",
         "-c:a", "pcm_s16le",
@@ -136,21 +190,10 @@ def convert_to_wav(video_path):
     ]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        step("FFmpeg", result.stderr[:200], "error")
+        step("FFmpeg", result.stderr[-300:], "error")
         sys.exit(1)
     size_mb = os.path.getsize(wav_path) / (1024*1024)
     step("🔊", f"WAV listo  ({size_mb:.1f} MB)", "done")
-    return wav_path
-
-def cleanup_wav(wav_path, video_path):
-    """Elimina el WAV temporal si fue generado (no era el original)"""
-    original_wav = str(Path(video_path).with_suffix(".wav"))
-    if os.path.exists(wav_path) and wav_path == original_wav:
-        try:
-            os.remove(wav_path)
-            step("🗑️ ", "WAV temporal eliminado del disco", "done")
-        except Exception as e:
-            step("🗑️ ", f"No se pudo eliminar WAV: {e}", "error")
 
 # ─────────────────────────────────────────────
 # TRANSCRIPCIÓN CON WHISPER.CPP (Vulkan AMD)
@@ -159,48 +202,60 @@ def transcribe_video(video_path):
     section("PASO 1 · Preparar audio")
     step("🎬", f"Video:  {Path(video_path).name}", "info")
 
-    # Convertir a WAV
-    wav_path = convert_to_wav(video_path)
-    output_base = str(Path(wav_path).with_suffix(""))
-
-    # Verificar whisper-cli.exe
+    # Verificar whisper-cli y modelo antes de convertir (falla rápido)
     if not os.path.exists(CONFIG["whisper_cli"]):
         step("whisper-cli.exe", f"No encontrado en: {CONFIG['whisper_cli']}", "error")
         sys.exit(1)
-
-    section("PASO 2 · Transcripción Whisper.cpp  [AMD Vulkan]")
-    step("⚡", "GPU: AMD RX 9060 XT  |  Modelo: large-v3", "info")
-    step("🎙️ ", "Procesando audio...", "running")
-    print()
-
-    cmd = [
-        CONFIG["whisper_cli"],
-        "-m", CONFIG["whisper_model"],
-        "-f", wav_path,
-        "-l", CONFIG["whisper_language"],
-        "--output-txt",
-        "--output-file", output_base,
-        "-t", str(CONFIG["whisper_threads"]),
-        "--device", str(CONFIG["whisper_gpu_device"]),
-        "--print-progress"
-    ]
-
-    t_start = time.time()
-    result = subprocess.run(cmd, capture_output=False, text=True, shell=False,
-                            cwd=str(Path(CONFIG["whisper_cli"]).parent))
-    elapsed = time.time() - t_start
-
-    txt_path = output_base + ".txt"
-    if not os.path.exists(txt_path):
-        step("Transcripción", "No se generó el archivo .txt", "error")
+    if not os.path.exists(CONFIG["whisper_model"]):
+        step("Modelo Whisper", f"No encontrado en: {CONFIG['whisper_model']}", "error")
         sys.exit(1)
 
-    with open(txt_path, "r", encoding="utf-8") as f:
-        transcript = f.read().strip()
+    # Todo el trabajo temporal va a una carpeta propia: nunca se toca ningún archivo del usuario
+    with tempfile.TemporaryDirectory(prefix="video_assistant_") as tmp:
+        wav_path = os.path.join(tmp, "audio.wav")
+        output_base = os.path.join(tmp, "audio")
+        convert_to_wav(video_path, wav_path)
 
-    # Guardar en carpeta y limpiar WAV temporal
+        section("PASO 2 · Transcripción Whisper.cpp  [Vulkan]")
+        step("⚡", f"GPU: dispositivo {CONFIG['whisper_gpu_device']}  |  Modelo: {Path(CONFIG['whisper_model']).name}", "info")
+        step("🎙️ ", "Procesando audio...", "running")
+        print()
+
+        cmd = [
+            CONFIG["whisper_cli"],
+            "-m", CONFIG["whisper_model"],
+            "-f", wav_path,
+            "-l", CONFIG["whisper_language"],
+            "--output-txt",
+            "--output-file", output_base,
+            "-t", str(CONFIG["whisper_threads"]),
+            "--device", str(CONFIG["whisper_gpu_device"]),
+            "--print-progress"
+        ]
+
+        t_start = time.time()
+        result = subprocess.run(cmd, capture_output=False, text=True, shell=False,
+                                cwd=str(Path(CONFIG["whisper_cli"]).parent))
+        elapsed = time.time() - t_start
+
+        if result.returncode != 0:
+            step("Whisper", f"whisper-cli terminó con código {result.returncode} "
+                            "(revisa la salida de arriba: GPU, modelo, parámetros)", "error")
+            sys.exit(1)
+
+        txt_path = output_base + ".txt"
+        if not os.path.exists(txt_path):
+            step("Transcripción", "No se generó el archivo .txt", "error")
+            sys.exit(1)
+
+        with open(txt_path, "r", encoding="utf-8") as f:
+            transcript = f.read().strip()
+
+    if not transcript:
+        step("Transcripción", "El resultado está vacío (¿el video tiene audio?)", "error")
+        sys.exit(1)
+
     saved_path = save_transcript(transcript, video_path)
-    cleanup_wav(wav_path, video_path)
 
     print_separator()
     step("📄", f"Transcripción guardada · {len(transcript):,} caracteres", "done")
@@ -225,14 +280,29 @@ def check_lmstudio():
 # ─────────────────────────────────────────────
 # GENERAR RESUMEN
 # ─────────────────────────────────────────────
-def generate_summary(transcript, video_path):
-    section("PASO 3 · Generando resumen con Qwen3")
+SUMMARY_SYSTEM = ("Eres un asistente experto en analizar y resumir contenido educativo. "
+                  "Responde siempre en español de forma clara y estructurada.")
 
-    # Si la transcripción es muy larga, usa solo el fragmento inicial
-    context = transcript[:CONFIG["context_limit"]]
-    truncated = len(transcript) > CONFIG["context_limit"]
-    if truncated:
-        print(f"⚠️  Video largo: usando los primeros {CONFIG['context_limit']} caracteres")
+def generate_summary(transcript, video_path):
+    section("PASO 3 · Generando resumen")
+
+    limit = CONFIG["context_limit"]
+    if len(transcript) <= limit:
+        context = transcript
+    else:
+        # Video largo: se resume por bloques y luego se unen los resúmenes (map-reduce)
+        chunks = chunk_text(transcript, limit)
+        step("📚", f"Video largo: {len(chunks)} bloques de ~{limit:,} caracteres", "info")
+        partials = []
+        for i, chunk in enumerate(chunks, 1):
+            print(f"\n  ⏳ Bloque {i}/{len(chunks)}...", flush=True)
+            partials.append(stream_chat([
+                {"role": "system", "content": SUMMARY_SYSTEM},
+                {"role": "user", "content": "Resume en detalle (puntos, conceptos y datos clave) esta parte "
+                                            f"{i} de {len(chunks)} de una transcripción:\n\n{chunk}"},
+            ]))
+        print()
+        context = "\n\n".join(f"[Parte {i}]\n{p}" for i, p in enumerate(partials, 1))
 
     prompt = f"""Analiza esta transcripción de un video educativo/tutorial y genera:
 
@@ -245,28 +315,12 @@ def generate_summary(transcript, video_path):
 Transcripción:
 {context}"""
 
-    response = client.chat.completions.create(
-        model=CONFIG["lmstudio_model"],
-        messages=[
-            {
-                "role": "system",
-                "content": "Eres un asistente experto en analizar y resumir contenido educativo. Responde siempre en español de forma clara y estructurada."
-            },
-            {"role": "user", "content": prompt}
-        ],
-        stream=True
-    )
-
-    summary = ""
-    for chunk in response:
-        if chunk.choices[0].delta.content:
-            text = chunk.choices[0].delta.content
-            print(text, end="", flush=True)
-            summary += text
-
+    summary = stream_chat([
+        {"role": "system", "content": SUMMARY_SYSTEM},
+        {"role": "user", "content": prompt},
+    ])
     print("\n")
 
-    # Guarda el resumen
     summary_path = save_summary(summary, video_path)
     print(f"✅ Resumen guardado en: {summary_path}")
 
@@ -275,10 +329,27 @@ Transcripción:
 # ─────────────────────────────────────────────
 # CHAT INTERACTIVO
 # ─────────────────────────────────────────────
-def chat_with_video(transcript, summary):
-    context = transcript[:CONFIG["context_limit"]]
+def relevant_context(transcript, question, budget):
+    """Si la transcripción no cabe, elige los bloques con más palabras en común con la pregunta"""
+    if len(transcript) <= budget:
+        return transcript
+    size = max(budget // 4, 1000)
+    chunks = chunk_text(transcript, size)
+    words = {w for w in re.findall(r"\w{4,}", question.lower())}
+    scored = []
+    for idx, c in enumerate(chunks):
+        low = c.lower()
+        scored.append((sum(low.count(w) for w in words), idx))
+    picked, used = [], 0
+    for score, idx in sorted(scored, key=lambda t: (-t[0], t[1])):
+        if used + len(chunks[idx]) > budget:
+            continue
+        picked.append(idx)
+        used += len(chunks[idx])
+    return "\n[...]\n".join(chunks[i] for i in sorted(picked))
 
-    system_prompt = f"""Eres un asistente inteligente que responde preguntas sobre un video educativo/tutorial.
+def build_system_prompt(summary, context):
+    return f"""Eres un asistente inteligente que responde preguntas sobre un video educativo/tutorial.
 
 RESUMEN DEL VIDEO:
 {summary[:2000]}
@@ -293,7 +364,9 @@ Instrucciones:
 - Puedes hacer quizzes, explicar conceptos, hacer comparaciones, etc.
 - Si el usuario escribe /think antes de su pregunta, razona paso a paso antes de responder"""
 
-    messages = [{"role": "system", "content": system_prompt}]
+def chat_with_video(transcript, summary):
+    long_video = len(transcript) > CONFIG["context_limit"]
+    messages = [{"role": "system", "content": build_system_prompt(summary, transcript[:CONFIG["context_limit"]])}]
 
     print_separator("═")
     print("  💬  MODO CHAT ACTIVADO")
@@ -322,7 +395,7 @@ Instrucciones:
 
         # Comandos especiales
         if user_input == "/resumen":
-            print(f"\n📋 {summary[:1000]}...")
+            print(f"\n📋 {summary}")
             continue
 
         if user_input == "/quiz":
@@ -331,23 +404,17 @@ Instrucciones:
         if user_input == "/conceptos":
             user_input = "Lista todos los conceptos, términos técnicos y herramientas mencionadas en el video con una breve explicación de cada uno."
 
+        if long_video:
+            # Reemplaza el contexto por los fragmentos más relevantes a esta pregunta
+            messages[0] = {"role": "system", "content": build_system_prompt(
+                summary, relevant_context(transcript, user_input, CONFIG["context_limit"]))}
+
         messages.append({"role": "user", "content": user_input})
 
         print("\n🤖 Asistente: ", end="", flush=True)
 
         try:
-            response = client.chat.completions.create(
-                model=CONFIG["lmstudio_model"],
-                messages=messages,
-                stream=True
-            )
-
-            answer = ""
-            for chunk in response:
-                if chunk.choices[0].delta.content:
-                    text = chunk.choices[0].delta.content
-                    print(text, end="", flush=True)
-                    answer += text
+            answer = stream_chat(messages)
 
             print()
             messages.append({"role": "assistant", "content": answer})
@@ -357,6 +424,7 @@ Instrucciones:
                 messages = [messages[0]] + messages[-20:]
 
         except Exception as e:
+            messages.pop()  # no dejar la pregunta sin respuesta en el historial
             print(f"\n❌ Error al conectar con LM Studio: {e}")
 
 # ─────────────────────────────────────────────
