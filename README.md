@@ -58,7 +58,7 @@ Inspirado en [CMTube-AI](https://github.com/rgcodeai/CMTube-AI), adaptado para v
 ### 2. Clonar el repositorio
 
 ```bash
-git clone https://github.com/tu-usuario/video-assistant-local.git
+git clone https://github.com/Reapaerraziel/video-assistant-local.git
 cd video-assistant-local
 ```
 
@@ -74,13 +74,13 @@ pip install -r requirements.txt
 
 1. Ve a [Releases de Whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases/latest)
 2. Descarga `whisper-bin-x64-Release-vulkan.zip`
-3. Extrae en `C:\AI\videochat\whisper\`
+3. Extrae en `C:\AI\whisper-bin-x64\`
 4. Crea la carpeta `models\` dentro y descarga el modelo:
 
 ```bash
 # Modelo recomendado (large-v3 ~3GB)
 # Descarga desde: https://huggingface.co/ggerganov/whisper.cpp
-# Coloca en: C:\AI\videochat\whisper\models\ggml-large-v3.bin
+# Coloca en: C:\AI\whisper-bin-x64\Release\models\ggml-large-v3.bin
 ```
 
 ### 5. Configurar LM Studio
@@ -94,18 +94,22 @@ pip install -r requirements.txt
 
 ## ⚙️ Configuración
 
-Edita el bloque `CONFIG` en `video_assistant.py`:
+Copia `config.example.json` como `config.json` (junto a `video_assistant.py`) y ajusta solo lo que cambie; `config.json` no se sube a git. También puedes usar variables de entorno `VIDEO_ASSISTANT_<CLAVE>`, por ejemplo `VIDEO_ASSISTANT_WHISPER_CLI`.
 
-```python
-CONFIG = {
-    "whisper_exe": r"C:\AI\videochat\whisper\whisper-cli.exe",
-    "whisper_model": r"C:\AI\videochat\whisper\models\ggml-large-v3.bin",
-    "lm_studio_url": "http://localhost:1234/v1",
-    "model_name": "qwen3-14b",
-    "context_limit": 80000,   # caracteres de transcripción
-    "language": "es",          # idioma del video
+```json
+{
+    "lmstudio_url": "http://localhost:1234/v1",
+    "lmstudio_model": "local-model",
+    "whisper_cli": "C:\\AI\\whisper-bin-x64\\Release\\whisper-cli.exe",
+    "whisper_model": "C:\\AI\\whisper-bin-x64\\Release\\models\\ggml-large-v3.bin",
+    "whisper_language": "es",
+    "whisper_gpu_device": 0,
+    "context_limit": 80000,
+    "output_dir": "transcripciones"
 }
 ```
+
+Si la transcripción supera `context_limit`, el resumen se genera por bloques y el chat usa los fragmentos más relevantes a cada pregunta.
 
 ---
 

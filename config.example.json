@@ -1,0 +1,11 @@
+{
+    "lmstudio_url": "http://localhost:1234/v1",
+    "lmstudio_model": "local-model",
+    "whisper_cli": "C:\\AI\\whisper-bin-x64\\Release\\whisper-cli.exe",
+    "whisper_model": "C:\\AI\\whisper-bin-x64\\Release\\models\\ggml-large-v3.bin",
+    "whisper_language": "es",
+    "whisper_threads": 8,
+    "whisper_gpu_device": 0,
+    "context_limit": 80000,
+    "output_dir": "transcripciones"
+}

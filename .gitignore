@@ -5,3 +5,4 @@ whisper/
 *.mkv
 transcripts/
 __pycache__/
+config.json
